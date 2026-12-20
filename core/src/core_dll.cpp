@@ -49,6 +49,7 @@
 #include <vise/shop_catalog.hpp>
 #include <vise/native_items.hpp>
 #include <vise/native_store.hpp>
+#include <vise/native_counter.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
@@ -7426,6 +7427,14 @@ private:
                                 log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
                             }) == VISE_OK) {
                         log(VISE_LOG_INFO, "VISE::_STORE_ITEM_ADD / _ITEM_SET_ADD_TO_NODE / _STORE_ITEM_INFO ready");
+                    }
+                    if (vise::core::register_native_counter(
+                            native_registry, static_cast<uintptr_t>(matched_base),
+                            match->identity.image_size, &has_valid_title_thread_tls,
+                            [](bool warn, const char* line) {
+                                log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+                            }) == VISE_OK) {
+                        log(VISE_LOG_INFO, "VISE::_STORE_RACKS_WATCH / _STORE_COUNTER_OPEN ready");
                     }
                 }
             }
