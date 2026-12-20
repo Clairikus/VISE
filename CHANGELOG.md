@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Mod clothing in the game's own wardrobe and clothing stores (`core/`, 1.0.2.1):** `VISE::_ITEM_INFO_ADD` / `_ITEM_INFO_PRELOAD` give a new item hash a record cloned from an existing item, `_ITEM_SET_ADD_LIKE` / `_ITEM_SET_ADD_SECTION` / `_ITEM_SET_ADD_TO_NODE` list it in wardrobe and store menus (a new wardrobe section included), `_TEXT_SET` / `_ITEM_SET_NAME` name it, `_WARDROBE_GRANT` / `_WARDROBE_GRANT_V` / `_WARDROBE_SLOT_OF` put it in the player's wardrobe, `_STORE_ITEM_ADD` / `_STORE_OPEN_SECTION` / `_STORE_RACKS_WATCH` / `_STORE_COUNTER_OPEN` sell it through the game's own clothing store menu, and read-only `_ITEM_INFO_FIND` / `_ITEM_INFO_COUNT` / `_ITEM_INFO_HASH_AT` / `_GAME_IMAGE_BASE` help find items. Every function used is checked byte for byte; see [`docs/native-wardrobe-store.md`](docs/native-wardrobe-store.md).
+
 ### Changed
 
 - **64 pictures instead of 16 (`core/`):** `picture_load` and `picture_rgba` share 64 slots, for all scripts and plugins together. The UI kit's atlas and the game atlas take a slot each, and a phone-app mod such as Phone Kit holds one picture per app icon plus up to four while an app is open, so 16 slots ran out at about ten apps. `vise-manage test` takes the same 64. The size limit for each picture is unchanged, and `picture_bind` keeps its 16 aliases.

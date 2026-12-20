@@ -376,6 +376,20 @@ All four natives are offered on `1.0.2.1` only after byte-for-byte prologue veri
 | `VISE::_WARDROBE_HAS_ITEM` | `0x5649534557524448` (`"VISEWRDH"`) | `(ped, item_hash) -> bool` | Linear scan of `Ext4` for `item_hash` (`false` if `item_hash == 0`) |
 | `VISE::_WARDROBE_ADD_ITEM` | `0x5649534557524441` (`"VISEWRDA"`) | `(ped, item_hash, slot_hash) -> bool` | Rejects `item_hash == 0`; maps `slot_hash == 0` -> `0xA1212100`; short-circuits to `true` if already owned without consuming a rate slot; caps at `6` grants/tick (logging on throttle); calls `CreateInvItem` + `EnqueueAddItem` under SEH guards |
 
+### 5.3.1 Mod Item and Item-Set Natives (`core/include/vise/native_items.hpp`)
+
+`1.0.2.1` only, offered after byte checks of the item lookup, item factory, GUID map and local inventory functions. Every call runs under `invoke_guarded`; a fault turns them off until restart. Arguments are read as `u64` cells, hashes use the low 32 bits.
+
+| Built-In Native | Hash | Signature | Behavior |
+|---|---|---|---|
+| `VISE::_ITEM_INFO_ADD` | `0x5649534549494144` (`"VISEIIAD"`) | `(item_hash, template_hash) -> i32` | Hooks the item info lookup (`0x00B1ED80`) so `item_hash` answers with a copy of the template's `0x68`-byte record when the game has none. `1` ready, `0` refused |
+| `VISE::_WARDROBE_GRANT` | `0x5649534557475254` (`"VISEWGRT"`) | `(item_hash, slot_hash, mode) -> i32` | Creates the item with the factory (`0x02EBAE30`), inserts it as a wardrobe child and registers it in the inventory GUID map. `slot_hash` required (see below); `mode` reserved, pass `1`. `0` added, `1` already owned, negative refused |
+| `VISE::_WARDROBE_SLOT_OF` | `0x5649534557534C54` (`"VISEWSLT"`) | `(item_hash) -> u32` | Slot hash of an owned wardrobe item with that hash, `0` when none |
+| `VISE::_ITEM_SET_ADD_LIKE` | `0x564953455341444C` (`"VISESADL"`) | `(item_hash, template_hash) -> i32` | Walks every set and node of the item set db (`*0x0ABB8E50`) and, in each node whose entries list `template_hash` but not `item_hash`, publishes a new entries array with `{item_hash, template tag, 0...}` right after the template. Returns nodes changed by this call (`0` when already done), `-1` not ready / db not loaded, `-2` fault |
+| `VISE::_ITEM_SET_ADD_SECTION` | `0x5649534553414453` (`"VISESADS"`) | `(parent_key, new_key, template_key, item_hash) -> i32` | Under every node keyed `parent_key` with no child keyed `new_key`, appends a clone (`0x40` bytes, real node size unconfirmed) of the child keyed `template_key`, rekeyed, with no children and a one-entry list holding `item_hash` (tag from the template's first entry). Returns sections added, `-1` / `-2` as above |
+
+Item set node layout used: `+0x00` u32 key, `+0x18` children pointer array, `+0x20` u16 child count, `+0x28` entries (`0x18` bytes each: u32 item hash, u32 tag, 16 zero bytes), `+0x30` u16 entry count, `+0x32` u16 entry capacity. `+0x22` is assumed to be the child capacity and is raised with the count only when its old value is at least the old count. Arrays are replaced, never edited in place (pointer published before count), and the new memory comes from `VirtualAlloc` and is never freed. Bounds: counts below `4096`, depth below `10`.
+
 ### 5.4 `HUD_SHOP_MENU` & `YscArray<u32>` Shop Catalog Helpers
 
 | Function / Item | RVA / Hash | Status | Details |

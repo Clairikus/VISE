@@ -1614,6 +1614,19 @@ local added2, add_err = vise.wardrobe.add(item_hash, 0, 0)
 
 `vise.wardrobe.count` with no ped, or ped `0`, reads the local inventory. `vise.wardrobe.get` with one argument reads the local inventory at a 0-based index; two arguments read `ped` at `index`. `slot_hash` `0` means `0xA1212100` (`SLOTID_NONE`); pass `0` explicitly to name a ped without a slot. At most 6 new grants run per tick. Every wardrobe call requires a script tick. C++ plugins use `vise::wardrobe::item_count` / `get_item` / `has_item` / `add_item`.
 
+Mod-defined clothing on `1.0.2.1` (see [native-wardrobe-store.md](native-wardrobe-store.md)): register a new item hash as a copy of an existing item, list it in the store's item sets, then grant it. See [re-deep/inventory-weapons-combat-1.0.2.1.md](re-deep/inventory-weapons-combat-1.0.2.1.md) section 5.3.1 for return codes.
+
+```luau
+local ready = vise.native.call("0x5649534549494144", "u64,u64->i32", item_hash, template_hash) -- _ITEM_INFO_ADD, 1 = ready
+local nodes = vise.native.call("0x564953455341444C", "u64,u64->i32", item_hash, template_hash) -- _ITEM_SET_ADD_LIKE
+local sections = vise.native.call("0x5649534553414453", "u64,u64,u64,u64->i32",
+    parent_key, new_key, template_key, item_hash) -- _ITEM_SET_ADD_SECTION
+local slot = vise.native.call("0x5649534557534C54", "u64->u32", template_hash) -- _WARDROBE_SLOT_OF
+local granted = vise.native.call("0x5649534557475254", "u64,u64,u64->i32", item_hash, slot, 1) -- _WARDROBE_GRANT
+```
+
+`_ITEM_SET_ADD_LIKE` and `_ITEM_SET_ADD_SECTION` return `-1` until the item set database is loaded; both are safe to call again (nodes and sections already there are skipped).
+
 Active story nodes (see [story-flow.md](story-flow.md)). The `vise.story.flow_*` helpers wrap the same built-ins and require a script tick. A failure returns `nil` or `false` plus a reason string.
 
 ```luau
