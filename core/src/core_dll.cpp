@@ -48,6 +48,7 @@
 #include <vise/item_catalog.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/native_items.hpp>
+#include <vise/native_store.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
@@ -4459,6 +4460,7 @@ void script_tick_detour(void* script_thread)
                                         vise::core::keep_text_labels(*g_script_bridge.text_labels, now);
                                     }
                                     vise::core::keep_native_items();
+                                    vise::core::keep_native_store();
                                 }
                             } catch (...) {
                             }
@@ -7416,6 +7418,14 @@ private:
                                 log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
                             }) == VISE_OK) {
                         log(VISE_LOG_INFO, "VISE::_ITEM_INFO_ADD / _WARDROBE_GRANT / _WARDROBE_SLOT_OF / _ITEM_SET_ADD_LIKE / _ITEM_SET_ADD_SECTION / _TEXT_SET / _ITEM_SET_NAME ready");
+                    }
+                    if (vise::core::register_native_store(
+                            native_registry, static_cast<uintptr_t>(matched_base),
+                            match->identity.image_size, &has_valid_title_thread_tls,
+                            [](bool warn, const char* line) {
+                                log_runtime_message(warn ? VISE_LOG_WARN : VISE_LOG_INFO, line);
+                            }) == VISE_OK) {
+                        log(VISE_LOG_INFO, "VISE::_STORE_ITEM_ADD / _ITEM_SET_ADD_TO_NODE / _STORE_ITEM_INFO ready");
                     }
                 }
             }
