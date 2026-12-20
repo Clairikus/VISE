@@ -45,6 +45,34 @@ inline constexpr const char* wardrobe_has_item_native_name = "VISE::_WARDROBE_HA
 inline constexpr uint64_t wardrobe_add_item_native_hash = 0x5649534557524441ull; // "VISEWRDA"
 inline constexpr const char* wardrobe_add_item_native_name = "VISE::_WARDROBE_ADD_ITEM";
 
+// Fork additions (native store & wardrobe work): read-only views of the game's
+// item info table (CItemInfoManager, the table inventory items point into).
+//   VISE::_ITEM_INFO_FIND(item_hash) -> u64 address of the item's info, 0 when unknown
+//   VISE::_ITEM_INFO_COUNT()         -> u32 number of item infos
+//   VISE::_ITEM_INFO_HASH_AT(index)  -> u32 item hash at a sorted index
+inline constexpr uint64_t item_info_find_native_hash = 0x564953454954464Eull; // "VISEITFN"
+inline constexpr const char* item_info_find_native_name = "VISE::_ITEM_INFO_FIND";
+inline constexpr uint64_t item_info_count_native_hash = 0x5649534549544354ull; // "VISEITCT"
+inline constexpr const char* item_info_count_native_name = "VISE::_ITEM_INFO_COUNT";
+inline constexpr uint64_t item_info_hash_at_native_hash = 0x5649534549544841ull; // "VISEITHA"
+inline constexpr const char* item_info_hash_at_native_name = "VISE::_ITEM_INFO_HASH_AT";
+// VISE::_GAME_IMAGE_BASE() -> u64 load address of game_scarlett_master.exe (for vise.memory.read).
+inline constexpr uint64_t game_image_base_native_hash = 0x5649534547424153ull; // "VISEGBAS"
+inline constexpr const char* game_image_base_native_name = "VISE::_GAME_IMAGE_BASE";
+
+// 1.0.2.1: item info lookup 0x03339ED0 loads the manager from .data 0x0ABB75A0
+// (mov rax, [rip+0x0787D6C0] at 0x03339ED9); 0x00B1ED80 binary-searches
+// entries at [mgr+0x58], u16 count at [mgr+0x60], stride 0x68, key u32 at +0,
+// info = entry + 8.
+inline constexpr uintptr_t item_info_manager_rva_1_0_2_1 = 0x0ABB75A0u;
+inline constexpr uintptr_t item_info_lookup_rva_1_0_2_1 = 0x03339ED0u;
+inline constexpr std::array<uint8_t, 16> item_info_lookup_prologue_1_0_2_1 = {
+    0x48u, 0x83u, 0xECu, 0x28u, 0x48u, 0x85u, 0xD2u, 0x75u,
+    0x19u, 0x48u, 0x8Bu, 0x05u, 0xC0u, 0xD6u, 0x87u, 0x07u};
+inline constexpr std::size_t item_info_entries_offset = 0x58u;
+inline constexpr std::size_t item_info_count_offset = 0x60u;
+inline constexpr std::size_t item_info_stride = 0x68u;
+
 // Default slot sentinel (SLOTID_NONE) used when slot_hash == 0.
 inline constexpr uint32_t wardrobe_default_slot_hash = 0xA1212100u;
 
@@ -118,6 +146,8 @@ struct ClothingInventoryGame {
                              uint32_t reason) = nullptr;
     void (*mirror_add)(uint32_t* out_err, void* src_inv, void* src_item, uint32_t reason) = nullptr;
     const uint32_t* no_transaction_id = nullptr;
+    void* const* item_info_manager = nullptr; // nullptr when the lookup bytes differ
+    uintptr_t image_base = 0u;
 };
 
 using ClothingInventoryLog = void (*)(bool warn, const char* line);
@@ -171,6 +201,11 @@ bool wardrobe_has_item(ClothingInventoryNative& state, uint64_t ped_lo, uint32_t
                        uint64_t ped_hi = 0u, bool has_hi = false) noexcept;
 bool wardrobe_add_item(ClothingInventoryNative& state, uint64_t ped_lo, uint32_t item_hash,
                        uint32_t slot_hash = 0u, uint64_t ped_hi = 0u, bool has_hi = false) noexcept;
+
+// Fork: guarded reads of the item info table.
+uint64_t item_info_find(ClothingInventoryNative& state, uint32_t item_hash) noexcept;
+uint32_t item_info_count(ClothingInventoryNative& state) noexcept;
+uint32_t item_info_hash_at(ClothingInventoryNative& state, uint32_t index) noexcept;
 
 // Built-in native handlers.
 vise_status_t wardrobe_item_count_native(void* user, NativeCallContext& ctx) noexcept;

@@ -61,6 +61,7 @@ struct ResolveCall {
     bool has_ecs_lookup = false;
     bool has_ped_lookup = false;
     bool has_inv_by_id = false;
+    bool has_item_info = false;
     bool has_no_tx_id = false;
     const char* failure_reason = nullptr;
 };
@@ -106,6 +107,8 @@ void resolve_thunk(void* user)
         in_image(call.offsets.inventory_manager, sizeof(void*), call.image_size) &&
         match_prologue(call.base, call.image_size, call.offsets.inventory_by_id,
                        clothing_inventory_by_id_prologue_1_0_2_1);
+    call.has_item_info = match_prologue(call.base, call.image_size, item_info_lookup_rva_1_0_2_1,
+                                        item_info_lookup_prologue_1_0_2_1);
     call.has_no_tx_id = in_image(call.offsets.no_transaction_id, sizeof(uint32_t), call.image_size);
     call.matched = true;
 }
@@ -449,6 +452,11 @@ const char* resolve_clothing_inventory_with_offsets(uintptr_t image_base, uint32
         out.no_transaction_id =
             reinterpret_cast<const uint32_t*>(image_base + offsets.no_transaction_id);
     }
+    out.image_base = image_base;
+    if (call.has_item_info) {
+        out.item_info_manager =
+            reinterpret_cast<void* const*>(image_base + item_info_manager_rva_1_0_2_1);
+    }
     return nullptr;
 }
 
@@ -637,6 +645,160 @@ vise_status_t wardrobe_add_item_native(void* user, NativeCallContext& ctx) noexc
     return VISE_OK;
 }
 
+namespace {
+
+struct ItemInfoCall {
+    void* const* manager_slot = nullptr;
+    uint32_t item_hash = 0u;
+    uint32_t index = 0u;
+    uint64_t found = 0u;
+    uint32_t count = 0u;
+    uint32_t hash_at = 0u;
+};
+
+bool item_info_table(void* const* slot, const uint8_t*& entries, uint32_t& count) noexcept
+{
+    entries = nullptr;
+    count = 0u;
+    if (!slot)
+        return false;
+    const auto* mgr = static_cast<const uint8_t*>(*slot);
+    if (!valid_ptr(mgr))
+        return false;
+    std::memcpy(&entries, mgr + item_info_entries_offset, sizeof(entries));
+    uint16_t n = 0u;
+    std::memcpy(&n, mgr + item_info_count_offset, sizeof(n));
+    if (!valid_ptr(entries) || n == 0u)
+        return false;
+    count = n;
+    return true;
+}
+
+void item_info_find_thunk(void* user)
+{
+    auto& call = *static_cast<ItemInfoCall*>(user);
+    const uint8_t* entries = nullptr;
+    uint32_t count = 0u;
+    if (!item_info_table(call.manager_slot, entries, count))
+        return;
+    uint32_t lo = 0u;
+    uint32_t hi = count;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        uint32_t key = 0u;
+        std::memcpy(&key, entries + static_cast<std::size_t>(mid) * item_info_stride, sizeof(key));
+        if (key < call.item_hash)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    if (lo >= count)
+        return;
+    uint32_t key = 0u;
+    std::memcpy(&key, entries + static_cast<std::size_t>(lo) * item_info_stride, sizeof(key));
+    if (key == call.item_hash)
+        call.found = reinterpret_cast<uint64_t>(entries + static_cast<std::size_t>(lo) * item_info_stride + 8u);
+}
+
+void item_info_count_thunk(void* user)
+{
+    auto& call = *static_cast<ItemInfoCall*>(user);
+    const uint8_t* entries = nullptr;
+    (void)item_info_table(call.manager_slot, entries, call.count);
+}
+
+void item_info_hash_at_thunk(void* user)
+{
+    auto& call = *static_cast<ItemInfoCall*>(user);
+    const uint8_t* entries = nullptr;
+    uint32_t count = 0u;
+    if (!item_info_table(call.manager_slot, entries, count) || call.index >= count)
+        return;
+    std::memcpy(&call.hash_at, entries + static_cast<std::size_t>(call.index) * item_info_stride,
+                sizeof(call.hash_at));
+}
+
+} // namespace
+
+uint64_t item_info_find(ClothingInventoryNative& state, uint32_t item_hash) noexcept
+{
+    if (item_hash == 0u || !state.game.item_info_manager || !can_run(state))
+        return 0u;
+    ItemInfoCall call{state.game.item_info_manager, item_hash};
+    if (invoke_guarded(item_info_find_thunk, &call).faulted)
+        return 0u;
+    return call.found;
+}
+
+uint32_t item_info_count(ClothingInventoryNative& state) noexcept
+{
+    if (!state.game.item_info_manager || !can_run(state))
+        return 0u;
+    ItemInfoCall call{state.game.item_info_manager};
+    if (invoke_guarded(item_info_count_thunk, &call).faulted)
+        return 0u;
+    return call.count;
+}
+
+uint32_t item_info_hash_at(ClothingInventoryNative& state, uint32_t index) noexcept
+{
+    if (!state.game.item_info_manager || !can_run(state))
+        return 0u;
+    ItemInfoCall call{state.game.item_info_manager};
+    call.index = index;
+    if (invoke_guarded(item_info_hash_at_thunk, &call).faulted)
+        return 0u;
+    return call.hash_at;
+}
+
+namespace {
+
+vise_status_t item_info_find_native(void* user, NativeCallContext& ctx) noexcept
+{
+    auto* const state = static_cast<ClothingInventoryNative*>(user);
+    if (!state)
+        return VISE_ERR_INTERNAL;
+    if (ctx.arg_count != 1u || ctx.arg_u64(0) > UINT32_MAX)
+        return VISE_ERR_INVALID_ARG;
+    ctx.set_return_u64(item_info_find(*state, static_cast<uint32_t>(ctx.arg_u64(0))));
+    return VISE_OK;
+}
+
+vise_status_t item_info_count_native(void* user, NativeCallContext& ctx) noexcept
+{
+    auto* const state = static_cast<ClothingInventoryNative*>(user);
+    if (!state)
+        return VISE_ERR_INTERNAL;
+    if (ctx.arg_count != 0u)
+        return VISE_ERR_INVALID_ARG;
+    ctx.set_return_u64(item_info_count(*state));
+    return VISE_OK;
+}
+
+vise_status_t item_info_hash_at_native(void* user, NativeCallContext& ctx) noexcept
+{
+    auto* const state = static_cast<ClothingInventoryNative*>(user);
+    if (!state)
+        return VISE_ERR_INTERNAL;
+    if (ctx.arg_count != 1u || ctx.arg_u64(0) > UINT32_MAX)
+        return VISE_ERR_INVALID_ARG;
+    ctx.set_return_u64(item_info_hash_at(*state, static_cast<uint32_t>(ctx.arg_u64(0))));
+    return VISE_OK;
+}
+
+vise_status_t game_image_base_native(void* user, NativeCallContext& ctx) noexcept
+{
+    auto* const state = static_cast<ClothingInventoryNative*>(user);
+    if (!state)
+        return VISE_ERR_INTERNAL;
+    if (ctx.arg_count != 0u)
+        return VISE_ERR_INVALID_ARG;
+    ctx.set_return_u64(static_cast<uint64_t>(state->game.image_base));
+    return VISE_OK;
+}
+
+} // namespace
+
 vise_status_t register_clothing_inventory_natives(NativeRegistry& registry,
                                                   ClothingInventoryNative& state) noexcept
 {
@@ -650,6 +812,10 @@ vise_status_t register_clothing_inventory_natives(NativeRegistry& registry,
         {wardrobe_get_item_native_hash, &wardrobe_get_item_native, wardrobe_get_item_native_name},
         {wardrobe_has_item_native_hash, &wardrobe_has_item_native, wardrobe_has_item_native_name},
         {wardrobe_add_item_native_hash, &wardrobe_add_item_native, wardrobe_add_item_native_name},
+        {item_info_find_native_hash, &item_info_find_native, item_info_find_native_name},
+        {item_info_count_native_hash, &item_info_count_native, item_info_count_native_name},
+        {item_info_hash_at_native_hash, &item_info_hash_at_native, item_info_hash_at_native_name},
+        {game_image_base_native_hash, &game_image_base_native, game_image_base_native_name},
     };
     for (const auto& entry : entries) {
         if (registry.contains(entry.hash))

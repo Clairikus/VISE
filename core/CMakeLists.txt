@@ -22,6 +22,7 @@ add_library(vise_offline_core STATIC
     src/gps_route.cpp
     src/cash.cpp
     src/clothing_inventory.cpp
+    src/native_items.cpp
     src/save_blob.cpp
     src/story_flow.cpp
     src/hud_hint.cpp
