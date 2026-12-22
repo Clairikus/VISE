@@ -55,11 +55,15 @@
 //     For an item added with _ITEM_INFO_ADD: maps the name labels of its UI
 //     data to the text hash joaat("vise_item_<8 hex digits>") and sets that
 //     text to `words`. 1 = done, -3 = item not added, -4 = text hook refused.
+// VISE::_GAME_MEMORY() -> i32
+//     MB of the game's main memory still free, -1 when unknown. For logs.
 //
 // _ITEM_INFO_ADD also clones the template's UI data entry (name labels, icon
 // records) and tint entry into the game's own sorted tables, so
 // FILLOUT_UI_DATA, the LOCALIZATION natives and engine name lookups find the
-// item; keep_native_items() puts the clones back after a table reload.
+// item; keep_native_items() puts the clones back after a table reload. New
+// items and names are gathered and go in together about four times a second:
+// every change copies the whole UI table and the old copy is never freed.
 //
 // Set arrays are replaced using the game allocator and retained while the
 // game may hold the pointers. Current owned headers are restored at shutdown.

@@ -31,6 +31,10 @@ Code: `core/src/native_items.cpp`, `core/src/native_store.cpp`, `core/src/native
 - **Tables are copied, never edited in place.** Sorted game tables and item set arrays get a new
   array with the added entry; the pointer is published before the count and the old array is
   left alone, since the game may still hold it. New memory is never freed.
+- **Item UI data goes in together.** The UI table has about 22,400 entries, so one copy is about
+  1 MB. New items and names are gathered and put in with one copy about four times a second; an
+  item's menu name and icon can therefore appear up to a quarter second after `_ITEM_INFO_ADD` or
+  `_ITEM_SET_NAME` returns. `vise.log` shows each copy and the game memory left.
 
 When the natives are there, `vise.log` says at start-up:
 
@@ -87,6 +91,12 @@ GUID `{0x8000000000000000, 0x56495345_<hash>}`, the same every time for one item
 | `VISE::_ITEM_SET_ADD_SECTION` | `0x5649534553414453` | `u64 parent_key, u64 new_key, u64 template_key, u64 item -> i32` | under every node `parent_key`, a copy of section `template_key` keyed `new_key` holding only the item; sections made, `-1` / `-2` as above |
 | `VISE::_ITEM_SET_ADD_TO_NODE` | `0x564953455341544E` | `u64 node_key, u64 item -> i32` | appends the item to every list keyed `node_key`; lists changed, `-1` / `-2` as above |
 
+### Buying
+
+The purchase transaction checks the unlock table itself (`0x02EC3CA0`), not through the
+`UNLOCK_IS_*` natives. Mod items have no unlock record, so without an answer there a purchase fails
+with `0xB1362542`. `_ITEM_INFO_ADD` hooks the check and answers yes for registered items only.
+
 ### Text
 
 | Native | Hash | Signature | Returns |
@@ -104,6 +114,7 @@ GUID `{0x8000000000000000, 0x56495345_<hash>}`, the same every time for one item
 | `VISE::_STORE_COUNTER_OPEN` | `0x56495345434E5452` | `f32 x, f32 y, f32 z, f32 max_dist -> i32` | opens the store menu of the nearest rack holding the running `_STORE_OPEN_SECTION` copies, as the game's own rack does; `1` sent, `0` no rack in reach, `-1` not ready, `-2` fault, `-4` no redirect running |
 | `VISE::_STORE_ITEM_INFO` | `0x5649534553544946` | `u64 item -> i32` | diagnostics in `vise.log`; source-list answers given, `-1` not on sale |
 | `VISE::_STORE_KIT_LOADED` | `0x56495345534B4954` | `u64 item -> i32` | `1` the item's clothing kit is loaded, `0` not (the store locks it), `-1` unknown |
+| `VISE::_STORE_ITEM_SHOW` | `0x5649534553545348` | `u64 item, u64 on -> i32` | `on` `0` takes a `_STORE_ITEM_ADD` item out of every store list, `1` puts it back (it stays registered and priced), so each store can sell its own selection; `1` done, `0` not added, `-1` not ready |
 
 The store menu shows an item only if the outfit fit check accepts its kit; for mod store items
 `_STORE_ITEM_ADD` hooks that check (`0x03EB3960` / `0x03EB39E0`) and answers yes when the game
@@ -117,6 +128,7 @@ refuses only because the item is new to it.
 | `VISE::_ITEM_INFO_COUNT` | `0x5649534549544354` | `-> u32` | number of item records |
 | `VISE::_ITEM_INFO_HASH_AT` | `0x5649534549544841` | `u32 index -> u32` | item hash at a sorted index |
 | `VISE::_GAME_IMAGE_BASE` | `0x5649534547424153` | `-> u64` | load address of the game executable (for `vise.memory.read`) |
+| `VISE::_GAME_MEMORY` | `0x564953454D454D47` | `-> i32` | MB of the game's main memory still free, `-1` unknown; for logs, the game closes when none is left |
 
 ## Typical use
 

@@ -7183,6 +7183,8 @@ type ViseBuiltinNativeName =
     | "VISE::_STORE_ITEM_INFO"
     | "VISE::_STORE_OPEN_SECTION"
     | "VISE::_STORE_KIT_LOADED"
+    | "VISE::_STORE_ITEM_SHOW"
+    | "VISE::_GAME_MEMORY"
     | "VISE::_STORE_RACKS_WATCH"
     | "VISE::_STORE_COUNTER_OPEN"
     | "VISE::_PHONE_NOTIFY"

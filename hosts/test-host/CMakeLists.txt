@@ -286,6 +286,12 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.fault_guard COMMAND vise_fault_guard_tests)
     set_tests_properties(vise.offline.core.fault_guard PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_sorted_table_tests sorted_table_tests.cpp)
+    target_link_libraries(vise_sorted_table_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_sorted_table_tests)
+    add_test(NAME vise.offline.core.sorted_table COMMAND vise_sorted_table_tests)
+    set_tests_properties(vise.offline.core.sorted_table PROPERTIES TIMEOUT 15)
+
     add_executable(vise_native_stub_tests native_stub_tests.cpp)
     target_link_libraries(vise_native_stub_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_native_stub_tests)

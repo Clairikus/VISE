@@ -14,6 +14,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **`VISE::_START_GPS_ROUTE_TO_BLIP` (a mission's route with its distance):** starts a scripted GPS route whose target is a blip. In GPS slot 1 the game then draws the distance at that blip, on the compass and under its mark in the world (the objective style needs the modifier `0x11FE3AE6` for the latter), and the player's waypoint stays untouched. [`docs/gps-route.md`](docs/gps-route.md) says when a distance shows, in place of the note of #411.
 
+- **`VISE::_STORE_ITEM_SHOW`:** takes a mod's store item out of the clothing store lists and puts it back, so each store can sell its own selection.
+- **`VISE::_GAME_MEMORY`:** MB of the game's main memory still free, for logs.
+
+### Fixed
+
+- **Game running out of memory with many mod clothing items (`core/src/native_items.cpp`):** each new item and each item name copied the whole item UI table (about 1 MB), and the old copies are never freed. New items and names now go in together with one copy.
+- **Buying mod clothing in the game's store menu (`core/src/native_items.cpp`):** the purchase's own unlock check refused items without an unlock record (`0xB1362542`). It now answers yes for registered mod items.
+
 ## [0.9.7] - 2026-12-22
 
 Full release notes: [`docs/releases/v0.9.7.md`](docs/releases/v0.9.7.md).

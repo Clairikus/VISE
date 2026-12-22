@@ -8,6 +8,7 @@
 // Wardrobe container = *(inv + 0x90): children at +0x08, u16 count at +0x10.
 // Item: +0x20 GUID (16 bytes), +0x38 info, +0x40 slot hash.
 #include <vise/native_items.hpp>
+#include <vise/sorted_table.hpp>
 #include <vise/weapon_register.hpp>
 #if defined(_WIN32) && defined(_MSC_VER) && defined(_M_X64)
 #include <vise/fault_guard.hpp>
@@ -87,6 +88,10 @@ struct ModItem {
     // the script thread).
     bool ui_seen = false;
     bool name_dirty = false;
+    // UI data to put in at the next flush (script thread only). Each change to
+    // the UI table copies all of it and the old copy is never freed, so new
+    // items and names are gathered and go in together (flush_ui).
+    bool ui_queued = false;
     // UNLOCK_IS_UNLOCK_FLAG_SET (flag hook): 1 = the game said no and we
     // said yes; logged once on the script thread.
     std::atomic<uint8_t> flag_seen{0u};
@@ -112,6 +117,16 @@ constexpr uintptr_t unlock_unlocked_rva = 0x01500390u;
 constexpr uintptr_t unlock_flag_rva = 0x020F4290u;
 constexpr std::array<uint8_t, 9> unlock_bytes{0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x3D};
 using UnlockFn = bool (*)(uint32_t hash, uint32_t arg);
+// The inventory transaction's unlock check (item, flag mask byte*, error list)
+// -> bool. Buying, and later steps of the same transaction (0x02ED24A0,
+// 0x02ED2909, 0x02ED3F1A ...), ask it whether the item is unlocked. It reads
+// the unlock table directly (0x006132A0 / 0x006132B0), so the hooks above
+// never see it; without an unlock record a purchase fails with 0xB1362542.
+constexpr uintptr_t acquire_check_rva = 0x02EC3CA0u;
+// push r14 / push rsi / push rdi / push rbx (5 bytes, moved) / sub rsp,0x98
+constexpr std::array<uint8_t, 12> acquire_check_bytes{0x41, 0x56, 0x56, 0x57, 0x53, 0x48,
+                                                      0x81, 0xEC, 0x98, 0x00, 0x00, 0x00};
+using AcquireCheckFn = bool (*)(uint32_t hash, uint8_t* mask, void* errors);
 
 struct PreloadEntry {
     uint32_t hash = 0u;
@@ -134,6 +149,7 @@ struct State {
     std::atomic<uint32_t> item_count{0u};
     bool ui_ok = false; // the game allocator matched: UI data cloning offered
     uint64_t last_keep_ms = 0u;
+    uint64_t last_flush_ms = 0u;
     bool text_ok = false; // the text lookup matched: text natives offered
     JumpHook text_hook;
     std::atomic<void*> text_original{nullptr};
@@ -146,6 +162,9 @@ struct State {
     std::atomic<void*> unlocked_original{nullptr};
     JumpHook flag_hook;
     std::atomic<void*> flag_original{nullptr};
+    JumpHook acquire_hook;
+    std::atomic<void*> acquire_original{nullptr};
+    std::atomic<uint32_t> acquire_logged{0u};
     bool unlock_hooks_tried = false;
     // Serializes hook installs and item appends: the preload worker and the
     // item load hook add items off the script thread.
@@ -243,6 +262,17 @@ bool flag_detour(uint32_t hash, uint32_t arg)
     return true;
 }
 
+bool acquire_detour(uint32_t hash, uint8_t* mask, void* errors)
+{
+    if (!g_state->stopping.load(std::memory_order_acquire) && find_mod_entry(hash)) {
+        if (g_state->acquire_logged.fetch_add(1u, std::memory_order_relaxed) < 8u)
+            logf(false, "VISE item %08X: the purchase's unlock check answered yes", hash);
+        return true;
+    }
+    auto original = reinterpret_cast<AcquireCheckFn>(g_state->acquire_original.load(std::memory_order_acquire));
+    return original ? original(hash, mask, errors) : false;
+}
+
 void ensure_unlock_hooks()
 {
     State* s = g_state;
@@ -269,6 +299,12 @@ void ensure_unlock_hooks()
                                                      h.detour, unlock_bytes, 6u, err);
         logf(!ok, "VISE::_ITEM_INFO_ADD: %s hook %s%s", h.name, ok ? "installed" : "refused: ", ok ? "" : err.c_str());
     }
+    std::string err;
+    const bool ok = native_clothing::install_hook(s->acquire_hook, s->acquire_original, s->base, s->image_size,
+                                                 acquire_check_rva, reinterpret_cast<void*>(&acquire_detour),
+                                                 acquire_check_bytes, 5u, err);
+    logf(!ok, "VISE::_ITEM_INFO_ADD: purchase unlock check hook %s%s", ok ? "installed" : "refused: ",
+         ok ? "" : err.c_str());
 }
 
 bool ready() noexcept
@@ -328,8 +364,8 @@ bool ensure_hook()
 }
 
 // Registers `hash` as a copy of `template_hash`'s record. Caller holds
-// add_mu. ui_now: clone the UI data now (script thread only); otherwise
-// keep_native_items() does it on the script thread.
+// add_mu. ui_now: queue the UI data for the next flush (script thread only);
+// otherwise keep_native_items() finds it missing and queues it.
 // 1 = ready (or the game has its own record), 0 = refused, -2 = template
 // not loaded (yet).
 int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now)
@@ -402,8 +438,8 @@ int32_t add_item_locked(uint32_t hash, uint32_t template_hash, bool ui_now)
     s->items[n].hash.store(hash, std::memory_order_relaxed);
     s->item_count.store(n + 1u, std::memory_order_release);
     if (ui_now) {
-        const int32_t ui = ui_apply(s->items[n], false);
-        logf(false, "VISE::_ITEM_INFO_ADD %08X from %08X ready (UI data: %d)", hash, template_hash, ui);
+        s->items[n].ui_queued = true;
+        logf(false, "VISE::_ITEM_INFO_ADD %08X from %08X ready (UI data queued)", hash, template_hash);
     } else {
         logf(false, "VISE item preload %08X from %08X registered (UI data on the next script tick)", hash,
              template_hash);
@@ -420,8 +456,8 @@ vise_status_t info_add_native(void*, NativeCallContext& ctx) noexcept
     const uint32_t template_hash = static_cast<uint32_t>(ctx.arg_u64(1));
     if (hash == 0u || template_hash == 0u || !ready())
         return VISE_OK;
-    if (ModItem* known = find_mod_item(hash)) {
-        (void)ui_apply(*known, false); // the UI table may have been reloaded
+    if (find_mod_item(hash)) {
+        // keep_native_items() puts its UI data back if a table reload drops it
         ctx.set_return_i32(1);
         return VISE_OK;
     }
@@ -1276,27 +1312,13 @@ uint8_t* game_alloc(uintptr_t base, std::size_t size)
     return p;
 }
 
-uint32_t table_lower(const uint8_t* arr, uint32_t n, std::size_t stride, uint32_t key)
-{
-    uint32_t lo = 0u;
-    uint32_t hi = n;
-    while (lo < hi) {
-        const uint32_t mid = lo + (hi - lo) / 2u;
-        if (rd<uint32_t>(arr + static_cast<std::size_t>(mid) * stride) < key)
-            lo = mid + 1u;
-        else
-            hi = mid;
-    }
-    return lo;
-}
-
 const uint8_t* table_find(const uint8_t* mgr, const SortedTable& t, uint32_t key)
 {
     const uint8_t* arr = rd<uint8_t*>(mgr + t.ptr_off);
     const uint16_t n = rd<uint16_t>(mgr + t.count_off);
     if (n == 0u || !sane_ptr(arr))
         return nullptr;
-    const uint32_t i = table_lower(arr, n, t.stride, key);
+    const uint32_t i = sorted_table::lower(arr, n, t.stride, key);
     const uint8_t* e = arr + static_cast<std::size_t>(i) * t.stride;
     return (i < n && rd<uint32_t>(e) == key) ? e : nullptr;
 }
@@ -1311,30 +1333,23 @@ void set_count(uint8_t* count_at, std::size_t cap_delta, uint16_t old_count, uin
         std::memcpy(count_at + cap_delta, &count, 2u);
 }
 
-// Inserts `entry` (t.stride bytes, key first) or replaces the entry with its key.
-bool table_put(uintptr_t base, uint8_t* mgr, const SortedTable& t, const uint8_t* entry)
+// Inserts or replaces `added_count` entries (t.stride bytes each, sorted by
+// key, each key once) with one new copy of the table.
+bool table_put(uintptr_t base, uint8_t* mgr, const SortedTable& t, const uint8_t* added, uint32_t added_count)
 {
+    if (added_count == 0u)
+        return true;
     const uint8_t* arr = rd<uint8_t*>(mgr + t.ptr_off);
     const uint16_t n = rd<uint16_t>(mgr + t.count_off);
     if (n != 0u && !sane_ptr(arr))
         return false;
-    const uint32_t key = rd<uint32_t>(entry);
-    const uint32_t pos = n != 0u ? table_lower(arr, n, t.stride, key) : 0u;
-    const bool replace = pos < n && rd<uint32_t>(arr + static_cast<std::size_t>(pos) * t.stride) == key;
-    const uint32_t count = replace ? n : n + 1u;
+    const uint32_t count = sorted_table::merged_count(arr, n, added, added_count, t.stride);
     if (count > 0xFFFFu)
         return false;
     uint8_t* fresh = game_alloc(base, static_cast<std::size_t>(count) * t.stride);
     if (!fresh)
         return false;
-    const std::size_t head = static_cast<std::size_t>(pos) * t.stride;
-    const std::size_t tail = static_cast<std::size_t>(pos + (replace ? 1u : 0u)) * t.stride;
-    const std::size_t total = static_cast<std::size_t>(n) * t.stride;
-    if (head)
-        std::memcpy(fresh, arr, head);
-    std::memcpy(fresh + head, entry, t.stride);
-    if (total > tail)
-        std::memcpy(fresh + head + t.stride, arr + tail, total - tail);
+    (void)sorted_table::merge(arr, n, added, added_count, t.stride, fresh);
     const uint16_t cap = rd<uint16_t>(mgr + t.cap_off);
     return native_clothing::publish_array(base + manager_rva, mgr, mgr + t.ptr_off, fresh,
                                           static_cast<uint16_t>(count), arr, n, cap >= n);
@@ -1419,75 +1434,198 @@ bool ui_clone(uintptr_t base, const uint8_t* src, uint32_t src_key, uint32_t key
     return true;
 }
 
-struct UiCall {
-    uintptr_t base;
-    ModItem* item;
-    bool force_name;
-    int32_t result;
+// The game's main memory, the heap game_alloc takes from: its size and what is
+// still free (vtable +0xE0 / +0x88). Zero when the object isn't the expected one.
+constexpr uintptr_t main_heap_rva = 0x071C1560u;
+constexpr uintptr_t main_heap_vtable_rva = 0x062FC060u;
+constexpr std::size_t main_heap_size_off = 0x1230u;
+constexpr std::size_t main_heap_free_off = 0x1248u;
+
+struct HeapInfo {
+    uint64_t free = 0u;
+    uint64_t size = 0u;
 };
 
-// Result: 1 cloned, 2 the game's own UI data kept, -1 no manager, -3 no
-// source entry, -4 copy failed, -5 publish failed.
-void ui_thunk(void* user)
+HeapInfo main_heap() noexcept
 {
-    auto& c = *static_cast<UiCall*>(user);
-    ModItem& item = *c.item;
-    auto* mgr = rd<uint8_t*>(reinterpret_cast<const uint8_t*>(c.base + manager_rva));
-    if (!sane_ptr(mgr)) {
-        c.result = -1;
-        return;
-    }
-    const uint32_t hash = item.hash.load(std::memory_order_relaxed);
-    const uint8_t* existing = table_find(mgr, ui_table, hash);
-    if (!item.ui_seen && existing)
-        item.ui_source = hash; // the game has UI data of its own for this hash
-    if (existing && !c.force_name) {
-        c.result = item.ui_source == hash && item.name_text == 0u ? 2 : 1;
-    } else {
-        const uint8_t* src = table_find(mgr, ui_table, item.ui_source);
-        uint32_t source_key = item.ui_source;
-        if (!src && item.ui_source == hash) {
-            source_key = item.template_hash;
-            src = table_find(mgr, ui_table, source_key);
-        }
-        if (src) {
-        alignas(16) uint8_t e[ui_entry_size];
-        item.last_icon_swapped = 0u;
-        if (!ui_clone(c.base, src, source_key, hash, item.name_text, e, item.icon_from, item.icon_to,
-                      item.last_icon_swapped))
-            c.result = -4;
-        else
-            c.result = table_put(c.base, mgr, ui_table, e) ? 1 : -5;
-        } else {
-            c.result = -3;
-        }
-    }
-    if (item.template_hash != 0u && item.template_hash != hash && !table_find(mgr, tint_table, hash)) {
-        if (const uint8_t* ts = table_find(mgr, tint_table, item.template_hash)) {
-            uint8_t te[0x0Cu];
-            std::memcpy(te, ts, sizeof(te));
-            std::memcpy(te, &hash, 4u);
-            (void)table_put(c.base, mgr, tint_table, te);
-        }
-    }
+    HeapInfo h{};
+    if (!native_clothing::image_range(g_state->base, g_state->image_size, main_heap_rva, main_heap_free_off + 8u))
+        return h;
+    const auto report = invoke_guarded(
+        [](void* user) {
+            auto& out = *static_cast<HeapInfo*>(user);
+            const uintptr_t base = g_state->base;
+            const auto* heap = reinterpret_cast<const uint8_t*>(base + main_heap_rva);
+            if (rd<uintptr_t>(heap) != base + main_heap_vtable_rva)
+                return;
+            const auto size = rd<uint64_t>(heap + main_heap_size_off);
+            const auto left = rd<uint64_t>(heap + main_heap_free_off);
+            if (left <= size)
+                out = {left, size};
+        },
+        &h);
+    return report.faulted ? HeapInfo{} : h;
 }
 
-int32_t ui_apply(ModItem& item, bool force_name) noexcept
+// VISE::_GAME_MEMORY() -> i32: MB of the game's main memory still free, -1
+// when unknown. For logs: the game closes when an allocation finds none left.
+vise_status_t game_memory_native(void*, NativeCallContext& ctx) noexcept
+{
+    if (ctx.arg_count != 0u)
+        return VISE_ERR_INVALID_ARG;
+    ctx.set_return_i32(-1);
+    if (!ready())
+        return VISE_OK;
+    const HeapInfo h = main_heap();
+    if (h.size != 0u)
+        ctx.set_return_i32(static_cast<int32_t>(h.free >> 20u));
+    return VISE_OK;
+}
+
+constexpr std::size_t tint_entry_size = 0x0Cu;
+
+// Script thread only (static: too large for the stack).
+struct UiBatch {
+    uintptr_t base = 0u;
+    bool force = false; // rebuild entries that are already there
+    uint32_t count = 0u;
+    std::array<ModItem*, max_items> items{};
+    std::array<int32_t, max_items> result{};
+    uint32_t put = 0u;           // out: UI entries put in
+    uint32_t table_entries = 0u; // out
+    std::array<uint8_t, max_items * ui_entry_size> ui{};
+    std::array<uint8_t, max_items * tint_entry_size> tint{};
+};
+UiBatch ui_batch;
+
+void sort_by_hash(UiBatch& b)
+{
+    std::sort(b.items.begin(), b.items.begin() + b.count, [](const ModItem* x, const ModItem* y) {
+        return x->hash.load(std::memory_order_relaxed) < y->hash.load(std::memory_order_relaxed);
+    });
+}
+
+// Result per item: 1 cloned, 2 the game's own UI data kept, -1 no manager,
+// -3 no source entry, -4 copy failed, -5 publish failed. Items are sorted by
+// hash, so the new entries are too.
+void ui_thunk(void* user)
+{
+    auto& b = *static_cast<UiBatch*>(user);
+    auto* mgr = rd<uint8_t*>(reinterpret_cast<const uint8_t*>(b.base + manager_rva));
+    if (!sane_ptr(mgr))
+        return; // results stay -1
+    std::array<bool, max_items> built{};
+    uint32_t tints = 0u;
+    for (uint32_t k = 0u; k < b.count; ++k) {
+        ModItem& item = *b.items[k];
+        const uint32_t hash = item.hash.load(std::memory_order_relaxed);
+        const uint8_t* existing = table_find(mgr, ui_table, hash);
+        if (!item.ui_seen && existing)
+            item.ui_source = hash; // the game has UI data of its own for this hash
+        if (existing && !b.force && !item.name_dirty) {
+            b.result[k] = item.ui_source == hash && item.name_text == 0u ? 2 : 1;
+        } else {
+            const uint8_t* src = table_find(mgr, ui_table, item.ui_source);
+            uint32_t source_key = item.ui_source;
+            if (!src && item.ui_source == hash) {
+                source_key = item.template_hash;
+                src = table_find(mgr, ui_table, source_key);
+            }
+            if (!src) {
+                b.result[k] = -3;
+            } else {
+                item.last_icon_swapped = 0u;
+                if (ui_clone(b.base, src, source_key, hash, item.name_text,
+                             b.ui.data() + static_cast<std::size_t>(b.put) * ui_entry_size, item.icon_from,
+                             item.icon_to, item.last_icon_swapped)) {
+                    built[k] = true;
+                    ++b.put;
+                    b.result[k] = 1;
+                } else {
+                    b.result[k] = -4;
+                }
+            }
+        }
+        if (item.template_hash != 0u && item.template_hash != hash && !table_find(mgr, tint_table, hash)) {
+            if (const uint8_t* ts = table_find(mgr, tint_table, item.template_hash)) {
+                uint8_t* te = b.tint.data() + static_cast<std::size_t>(tints++) * tint_entry_size;
+                std::memcpy(te, ts, tint_entry_size);
+                std::memcpy(te, &hash, 4u);
+            }
+        }
+    }
+    if (!table_put(b.base, mgr, ui_table, b.ui.data(), b.put)) {
+        b.put = 0u;
+        for (uint32_t k = 0u; k < b.count; ++k) {
+            if (built[k])
+                b.result[k] = -5;
+        }
+    }
+    (void)table_put(b.base, mgr, tint_table, b.tint.data(), tints);
+    b.table_entries = rd<uint16_t>(mgr + ui_table.count_off);
+}
+
+// Puts the UI data of ui_batch's items in. False on a fault.
+bool run_ui_batch(bool force) noexcept
+{
+    UiBatch& b = ui_batch;
+    b.base = g_state->base;
+    b.force = force;
+    b.put = 0u;
+    b.table_entries = 0u;
+    b.result.fill(-1);
+    sort_by_hash(b);
+    const FaultReport r = invoke_guarded(ui_thunk, &b);
+    for (uint32_t k = 0u; k < b.count; ++k) {
+        ModItem& item = *b.items[k];
+        item.ui_queued = false; // keep_native_items() queues what is still missing
+        if (!r.faulted && b.result[k] > 0) {
+            item.ui_seen = true;
+            item.name_dirty = false;
+        }
+    }
+    if (r.faulted)
+        set_fault("VISE item UI data", b.items[0]->hash.load(std::memory_order_relaxed), r);
+    return !r.faulted;
+}
+
+// One item, now: for callers that need the result (weapon items).
+int32_t ui_apply(ModItem& item, bool force) noexcept
 {
     State* s = g_state;
     if (!s->ui_ok || s->disabled)
         return -6;
-    UiCall c{s->base, &item, force_name || item.name_dirty, 0};
-    const FaultReport r = invoke_guarded(ui_thunk, &c);
-    if (r.faulted) {
-        set_fault("VISE item UI data", item.hash.load(std::memory_order_relaxed), r);
-        return -2;
+    ui_batch.items[0] = &item;
+    ui_batch.count = 1u;
+    return run_ui_batch(force) ? ui_batch.result[0] : -2;
+}
+
+// Every queued item, with one copy of the UI table.
+void flush_ui() noexcept
+{
+    State* s = g_state;
+    if (!s->ui_ok || s->disabled)
+        return;
+    UiBatch& b = ui_batch;
+    b.count = 0u;
+    for (uint32_t i = 0u, n = s->item_count.load(std::memory_order_acquire); i < n; ++i) {
+        if (s->items[i].ui_queued)
+            b.items[b.count++] = &s->items[i];
     }
-    if (c.result > 0) {
-        item.ui_seen = true;
-        item.name_dirty = false;
+    if (b.count == 0u || !run_ui_batch(false))
+        return;
+    uint32_t failed = 0u;
+    for (uint32_t k = 0u; k < b.count; ++k) {
+        if (b.result[k] > 0)
+            continue;
+        ++failed;
+        logf(true, "VISE item UI data %08X: %d", b.items[k]->hash.load(std::memory_order_relaxed), b.result[k]);
     }
-    return c.result;
+    const HeapInfo h = main_heap();
+    logf(failed != 0u, "VISE item UI data: %u of %u item(s) put in with one table copy (%u entries), %u failed; "
+                       "game memory free: %llu of %llu MB",
+         b.put, b.count, b.table_entries, failed, static_cast<unsigned long long>(h.free >> 20u),
+         static_cast<unsigned long long>(h.size >> 20u));
 }
 
 struct KeepCall {
@@ -1667,8 +1805,8 @@ vise_status_t text_set_native(void*, NativeCallContext& ctx) noexcept
 
 // VISE::_ITEM_SET_NAME(item_hash, words buf) -> i32: gives an item added with
 // _ITEM_INFO_ADD the name `words` (text hash joaat("vise_item_<hex>") in its
-// UI data's name labels). 1 = done, -1 not ready, -3 item not added,
-// -4 text hook refused, other values: the UI data result (see ui_thunk).
+// UI data's name labels, which are put in at the next flush). 1 = done, -1 not
+// ready, -3 item not added, -4 text hook refused.
 vise_status_t item_set_name_native(void*, NativeCallContext& ctx) noexcept
 {
     if (ctx.arg_count != 2u)
@@ -1701,9 +1839,10 @@ vise_status_t item_set_name_native(void*, NativeCallContext& ctx) noexcept
     }
     item->name_dirty = item->name_dirty || item->name_text != text;
     item->name_text = text;
-    const int32_t ui = ui_apply(*item, false);
-    logf(ui != 1, "VISE::_ITEM_SET_NAME %08X = \"%s\" (text %08X, UI data %d)", hash, w.bytes, text, ui);
-    ctx.set_return_i32(ui);
+    if (item->name_dirty)
+        item->ui_queued = true;
+    logf(false, "VISE::_ITEM_SET_NAME %08X = \"%s\" (text %08X)", hash, w.bytes, text);
+    ctx.set_return_i32(1);
     return VISE_OK;
 }
 
@@ -2117,6 +2256,7 @@ vise_status_t register_native_items(NativeRegistry& registry, uintptr_t image_ba
         {0x5649534553414453ull, &set_add_section_native, "VISE::_ITEM_SET_ADD_SECTION"}, // "VISESADS"
         {0x5649534554585354ull, &text_set_native, "VISE::_TEXT_SET"},              // "VISETXST"
         {0x56495345494E414Dull, &item_set_name_native, "VISE::_ITEM_SET_NAME"},    // "VISEINAM"
+        {0x564953454D454D47ull, &game_memory_native, "VISE::_GAME_MEMORY"},        // "VISEMEMG"
     };
     try {
     for (const auto& e : entries) {
@@ -2152,7 +2292,7 @@ void shutdown_native_items() noexcept
         return;
     std::lock_guard<std::mutex> lock(s->add_mu);
     bool ok = true;
-    for (JumpHook* hook : {&s->load_hook, &s->flag_hook, &s->unlocked_hook, &s->visible_hook, &s->text_hook, &s->hook})
+    for (JumpHook* hook : {&s->load_hook, &s->acquire_hook, &s->flag_hook, &s->unlocked_hook, &s->visible_hook, &s->text_hook, &s->hook})
         ok = native_clothing::remove_hook(*hook) && ok;
     s->hook_tried = s->text_hook_tried = s->unlock_hooks_tried = false;
     for (uint32_t i = 0u; i < s->item_count.load(); ++i)
@@ -2167,6 +2307,10 @@ void keep_native_items() noexcept
     if (!s || !s->ui_ok || s->item_count.load(std::memory_order_acquire) == 0u || !ready())
         return;
     const uint64_t now = ::GetTickCount64();
+    if (now - s->last_flush_ms >= 250u) {
+        s->last_flush_ms = now;
+        flush_ui();
+    }
     if (now - s->last_keep_ms < 1000u)
         return;
     s->last_keep_ms = now;
@@ -2188,12 +2332,9 @@ void keep_native_items() noexcept
         set_fault("VISE item UI maintenance", 0u, report);
         return;
     }
-    for (uint32_t i = 0u; i < c.count; ++i) {
-        ModItem& it = s->items[c.missing[i]];
-        const int32_t r = ui_apply(it, false);
-        logf(r != 1 && r != 2, "VISE item UI data %08X put in (new or after a reload): %d",
-             it.hash.load(std::memory_order_relaxed), r);
-    }
+    for (uint32_t i = 0u; i < c.count; ++i)
+        s->items[c.missing[i]].ui_queued = true; // new, or dropped by a reload
+    flush_ui();
 }
 
 } // namespace vise::core
